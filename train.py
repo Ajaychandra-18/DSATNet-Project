@@ -23,6 +23,8 @@ import json
 import random
 import time
 from pathlib import Path
+import datetime
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -58,7 +60,9 @@ def parse_args():
     parser.add_argument("--fusion-channels", type=int, default=128)
     parser.add_argument("--drop-prob", type=float, default=0.05)
     parser.add_argument("--resume", action="store_true",
-                        help="Resume from output-dir/best_model.pth and continue to --epochs total epochs.")
+                        help="Resume from output-dir/best_model.pth; continue after that checkpoint's epoch.")
+    parser.add_argument("--skip-test-eval", action="store_true",
+                        help="Do not evaluate the test split at the end of this training run.")
     parser.add_argument("--amp", action="store_true",
                         help="Use CUDA automatic mixed precision.")
     parser.add_argument("--no-amp", action="store_true",
@@ -275,6 +279,8 @@ def main():
     best_dice = -1.0
     history = []
     best_path = output_dir / "best_model.pth"
+    last_path = output_dir / "last_model.pth"
+    history_path = output_dir / "history.json"
     start_epoch = 1
 
     if args.resume:
@@ -287,18 +293,32 @@ def main():
         if "optimizer_state_dict" in checkpoint:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         best_dice = float(checkpoint.get("best_val_dice", -1.0))
-        start_epoch = int(checkpoint.get("epoch", 0)) + 1
-        history_path = output_dir / "history.json"
+        best_epoch = int(checkpoint.get("epoch", 0))
+        start_epoch = best_epoch + 1
+
         if history_path.is_file():
             with open(history_path, "r", encoding="utf-8") as f:
-                history = json.load(f)
+                old_history = json.load(f)
+            # Keep history consistent with the selected best checkpoint.
+            history = [r for r in old_history if int(r.get("epoch", 0)) <= best_epoch]
+            if len(history) != len(old_history):
+                backup_path = output_dir / (
+                    "history_before_resume_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + ".json"
+                )
+                shutil.copy2(history_path, backup_path)
+                print(f"Original 50-epoch history backed up to: {backup_path}")
+                print(
+                    f"History will continue from best checkpoint epoch {best_epoch}; "
+                    f"discarding later records from the active history only."
+                )
+
         print(
-            f"Resuming from epoch {start_epoch}; "
-            f"best validation Dice so far: {best_dice:.4f}"
+            f"Resuming from BEST checkpoint at epoch {best_epoch}; "
+            f"next epoch is {start_epoch}; best validation Dice: {best_dice:.4f}"
         )
         if start_epoch > args.epochs:
             raise ValueError(
-                f"Checkpoint is already at epoch {start_epoch - 1}, "
+                f"Checkpoint is already at epoch {best_epoch}, "
                 f"which is >= requested total epochs ({args.epochs})."
             )
     else:
@@ -371,30 +391,47 @@ def main():
             )
             print(f"Saved best checkpoint: {best_path}")
 
-        with open(output_dir / "history.json", "w", encoding="utf-8") as f:
+        # Save the latest completed epoch independently of the best checkpoint.
+        torch.save(
+            {
+                "epoch": epoch,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "val_dice": float(val_metrics["dice"]),
+                "best_val_dice": float(best_dice),
+                "args": vars(args),
+            },
+            last_path,
+        )
+
+        with open(history_path, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
 
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    print("\nLoading best validation checkpoint for final test evaluation...")
-    checkpoint = torch.load(best_path, map_location=device, weights_only=False)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    test_metrics = evaluate(
-        model, test_loader, device, amp_enabled, desc="Final test"
-    )
+    if not args.skip_test_eval:
+        print("\nLoading best validation checkpoint for final test evaluation...")
+        checkpoint = torch.load(best_path, map_location=device, weights_only=False)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        test_metrics = evaluate(
+            model, test_loader, device, amp_enabled, desc="Final test"
+        )
 
-    results = {
-        "best_epoch": checkpoint["epoch"],
-        "best_validation_dice": checkpoint["best_val_dice"],
-        "test_metrics": test_metrics,
-    }
-    with open(output_dir / "test_metrics.json", "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2)
+        results = {
+            "best_epoch": checkpoint["epoch"],
+            "best_validation_dice": checkpoint["best_val_dice"],
+            "test_metrics": test_metrics,
+        }
+        with open(output_dir / "test_metrics.json", "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2)
 
-    print("\n========== FINAL TEST RESULTS ==========")
-    for key, value in test_metrics.items():
-        print(f"{key}: {value:.4f}")
+        print("\n========== FINAL TEST RESULTS ==========")
+        for key, value in test_metrics.items():
+            print(f"{key}: {value:.4f}")
+    else:
+        print("\nSkipping test-set evaluation as requested. Run eval.py after training.")
+
     print(f"\nSaved outputs to: {output_dir}")
 
 
